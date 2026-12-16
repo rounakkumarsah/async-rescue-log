@@ -25,3 +25,9 @@ SET status = 'processing',
 WHERE webhook_idempotency.status = 'failed'
    OR (webhook_idempotency.status = 'processing' AND webhook_idempotency.updated_at < NOW() - INTERVAL '5 minutes')
 RETURNING event_id;
+
+```
+
+## Files
+- **Database Schema:** [schema.sql](./schema.sql)
+- **n8n Workflow Export:** [01-n8n-webhook-idempotency.json](./01-n8n-webhook-idempotency.json)
