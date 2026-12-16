@@ -1,0 +1,250 @@
+{
+  "name": "01-n8n-webhook-idempotency",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "test-idempotency",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "9bc12b2b-fa91-4380-b4d2-3d80dc78812a",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -400,
+        -112
+      ],
+      "webhookId": "efc0ef45-4ca7-4fdd-9a11-9982ce0c0d4c"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: \"accepted\", event_id: $('Webhook').item.json.body.event_id }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "567bee08-f0ef-4c34-ad9b-12d50cedb837",
+      "name": "Respond 200 Immediately",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        48,
+        -112
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO webhook_idempotency (event_id, source, status, payload)\nVALUES ($1, 'stripe', 'processing', $2::jsonb)\nON CONFLICT (event_id) DO UPDATE\nSET status = 'processing',\n    error_message = NULL,\n    updated_at = NOW()\nWHERE webhook_idempotency.status = 'failed'\n   OR (webhook_idempotency.status = 'processing' AND webhook_idempotency.updated_at < NOW() - INTERVAL '5 minutes')\nRETURNING event_id;",
+        "options": {
+          "queryReplacement": "={{ [$json.body.event_id, JSON.stringify($json.body)] }}"
+        }
+      },
+      "id": "b9cddc3d-2630-4463-94a2-2199208a3911",
+      "name": "Postgres Atomic Claim Gate",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -176,
+        -112
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "kLKgm94DkWO5TGyv",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-claimed",
+              "leftValue": "={{ $json.event_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "818fe124-1adb-4fcc-8dec-f480e6ff294d",
+      "name": "Claim Acquired?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        272,
+        -112
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE webhook_idempotency\nSET status = 'completed', updated_at = NOW()\nWHERE event_id = $1\nRETURNING event_id, status;",
+        "options": {
+          "queryReplacement": "={{ [$json.event_id] }}"
+        }
+      },
+      "id": "79c9f54a-fb9a-4fce-8510-78794b9e792a",
+      "name": "Mark Completed (After Side Effect)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        720,
+        -304
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "kLKgm94DkWO5TGyv",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "57e29ad8-e2c0-4b74-bd38-37da03243c49",
+      "name": "Duplicate Blocked",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        496,
+        -16
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $('Webhook').first().json.body;\nif (body.force_fail === true) {\n  throw new Error('Simulated downstream API timeout');\n}\nreturn $input.all();"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        496,
+        -208
+      ],
+      "id": "319f4481-cc19-4010-aee4-49d6cb0eb92e",
+      "name": "Side Effect (API Call)",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE webhook_idempotency\nSET status = 'failed',\n    error_message = $2,\n    updated_at = NOW()\nWHERE event_id = $1;",
+        "options": {
+          "queryReplacement": "={{ [$('Webhook').first().json.body.event_id, String($json.error || 'Unknown error')] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        720,
+        -112
+      ],
+      "id": "79ea57bc-0972-465e-ba40-c3aba65dd119",
+      "name": "Mark Failed",
+      "credentials": {
+        "postgres": {
+          "id": "kLKgm94DkWO5TGyv",
+          "name": "Postgres account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Postgres Atomic Claim Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 200 Immediately": {
+      "main": [
+        [
+          {
+            "node": "Claim Acquired?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres Atomic Claim Gate": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 Immediately",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Acquired?": {
+      "main": [
+        [
+          {
+            "node": "Side Effect (API Call)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Duplicate Blocked",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Side Effect (API Call)": {
+      "main": [
+        [
+          {
+            "node": "Mark Completed (After Side Effect)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": false
+  },
+  "versionId": "a7e3704b-d71d-43b6-a87f-54eb98fc3244",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "44e9a588729fa2f6f0c321e12cb20c7806f00fd5561273be4ee788e75ae2d28f"
+  },
+  "id": "nR65YYTGYOcJsDKgaRoS6",
+  "tags": []
+}
