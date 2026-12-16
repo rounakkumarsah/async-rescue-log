@@ -8,13 +8,20 @@ A webhook triggers an n8n workflow that sends an email/invoice (Step 3) and upda
 2. No atomic deduplication gate before executing non-idempotent actions.
 
 ## The Fix
-1. **Immediate ACK:** Respond `200 OK` immediately after persisting the event, decoupling upstream timeouts from downstream execution.
-2. **Atomic Postgres Claim Gate:** Use `INSERT ... ON CONFLICT (event_id) DO NOTHING RETURNING event_id`. Only the first worker gets a returned row and proceeds; all retries return 0 rows and exit cleanly.
-3. **Status Finalization:** Update `status = 'completed'` on success, or `'failed'` with `error_message` via an Error Trigger branch.
+
+1. **Atomic Postgres Claim Gate (Write-Before-ACK):** Execute `INSERT ... ON CONFLICT (event_id) DO UPDATE` *before* returning `200 OK`. Fresh events are claimed atomically; `completed` or active `processing` duplicates return 0 rows and exit cleanly; `failed` events or stale `processing` leases (> 5 min) are automatically reclaimed on retry.
+2. **Immediate ACK:** Respond `200 OK` right after the durable Postgres claim succeeds, decoupling upstream webhook timeouts from slow downstream side effects without risking silent data loss.
+3. **Status Finalization & Dead-Letter Path:** Update `status = 'completed'` on side-effect success, or route failures via node-level error output (`Continue (using error output)`) to `Mark Failed`, recording `status = 'failed'` and `error_message` for safe retry recovery.
 
 ## Exact SQL Gate (Used in n8n Postgres Node)
+
 ```sql
 INSERT INTO webhook_idempotency (event_id, source, status, payload)
 VALUES ($1, 'stripe', 'processing', $2::jsonb)
-ON CONFLICT (event_id) DO NOTHING
+ON CONFLICT (event_id) DO UPDATE
+SET status = 'processing',
+    error_message = NULL,
+    updated_at = NOW()
+WHERE webhook_idempotency.status = 'failed'
+   OR (webhook_idempotency.status = 'processing' AND webhook_idempotency.updated_at < NOW() - INTERVAL '5 minutes')
 RETURNING event_id;
