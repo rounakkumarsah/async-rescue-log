@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -211,7 +214,8 @@ def test_stale_processing_lease_reclaimed(tmp_path: Path) -> None:
     store = IdempotencyStore(tmp_path / "events.db", stale_lease_seconds=300)
 
     # Simulate a previous worker claiming the event and crashing before completion
-    assert store.claim_event("evt_crash_01", "invoice.paid", now=clock[0]) is True
+    outcome, _ = store.claim_event("evt_crash_01", "invoice.paid", now=clock[0])
+    assert outcome == "claimed"
 
     # Retry arrives after stale lease timeout (> 300s)
     clock[0] += 301
@@ -276,3 +280,121 @@ def test_duplicate_timestamp_header_rejected(tmp_path: Path) -> None:
         headers={"stripe-signature": smuggled_header},
     )
     assert res.status_code == 400
+
+
+def test_in_progress_event_returns_409_not_200(tmp_path: Path) -> None:
+    secret = "whsec_test_primary"
+    now = 1_700_000_000
+    store = IdempotencyStore(tmp_path / "events.db", stale_lease_seconds=300)
+    outcome, _ = store.claim_event("evt_inflight_01", "invoice.paid", now=now)
+    assert outcome == "claimed"
+
+    app = create_app(
+        signing_secrets=[secret],
+        store=store,
+        now_fn=lambda: now + 10,
+    )
+    raw_body = b'{"id":"evt_inflight_01","type":"invoice.paid"}'
+    with TestClient(app) as client:
+        res = client.post(
+            "/webhooks/stripe",
+            content=raw_body,
+            headers={"stripe-signature": sign_payload(raw_body, secret, now + 10)},
+        )
+    assert res.status_code == 409
+
+
+def test_stale_worker_cannot_overwrite_reclaimed_lease(tmp_path: Path) -> None:
+    store = IdempotencyStore(tmp_path / "events.db", stale_lease_seconds=300)
+
+    outcome_a, token_a = store.claim_event("evt_fence_01", "invoice.paid", now=1_700_000_000)
+    assert outcome_a == "claimed"
+    assert token_a is not None
+
+    outcome_b, token_b = store.claim_event("evt_fence_01", "invoice.paid", now=1_700_000_301)
+    assert outcome_b == "claimed"
+    assert token_b is not None
+    assert token_b != token_a
+
+    assert store.mark_failed("evt_fence_01", token_a, "stale error", now=1_700_000_302) is False
+    assert store.mark_completed("evt_fence_01", token_a, now=1_700_000_302) is False
+
+    row_mid = store.get_event("evt_fence_01")
+    assert row_mid is not None
+    assert row_mid["status"] == "processing"
+    assert row_mid["claim_token"] == token_b
+
+    assert store.mark_completed("evt_fence_01", token_b, now=1_700_000_303) is True
+    row_final = store.get_event("evt_fence_01")
+    assert row_final is not None
+    assert row_final["status"] == "completed"
+    assert row_final["claim_token"] is None
+
+
+def test_concurrent_duplicate_requests_run_handler_once(tmp_path: Path) -> None:
+    secret = "whsec_test_primary"
+    now = 1_700_000_000
+    handled: list[str] = []
+    lock = threading.Lock()
+
+    def slow_handler(evt: dict[str, object]) -> None:
+        time.sleep(0.05)
+        with lock:
+            handled.append(str(evt["id"]))
+
+    app = create_app(
+        signing_secrets=[secret],
+        db_path=tmp_path / "events.db",
+        now_fn=lambda: now,
+        event_handler=slow_handler,
+    )
+    raw_body = b'{"id":"evt_race_01","type":"invoice.paid"}'
+    sig_header = sign_payload(raw_body, secret, now)
+
+    def send(_: int) -> tuple[int, dict[str, object]]:
+        with TestClient(app) as client:
+            res = client.post(
+                "/webhooks/stripe",
+                content=raw_body,
+                headers={"stripe-signature": sig_header},
+            )
+            return res.status_code, res.json()
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        results = list(pool.map(send, range(5)))
+
+    assert handled == ["evt_race_01"]
+    processed = [r for r in results if r[0] == 200 and r[1].get("status") == "processed"]
+    rejected_or_dup = [
+        r
+        for r in results
+        if r[0] == 409 or (r[0] == 200 and r[1].get("status") == "duplicate_ignored")
+    ]
+    assert len(processed) == 1
+    assert len(rejected_or_dup) == 4
+
+
+def test_signature_header_dos_and_non_ascii_timestamp_rejected(tmp_path: Path) -> None:
+    secret = "whsec_test_primary"
+    now = 1_700_000_000
+    app = create_app(
+        signing_secrets=[secret],
+        db_path=tmp_path / "events.db",
+        now_fn=lambda: now,
+    )
+    raw_body = b'{"id":"evt_hdr_01","type":"invoice.paid"}'
+    valid_sig = sign_payload(raw_body, secret, now).split(",v1=")[1]
+
+    bad_headers = [
+        f"t={now}," + ",".join([f"v1={valid_sig}"] * 11),
+        f"t=1_700_000_000,v1={valid_sig}",
+        f"t=+{now},v1={valid_sig}",
+    ]
+    with TestClient(app) as client:
+        for hdr in bad_headers:
+            res = client.post(
+                "/webhooks/stripe",
+                content=raw_body,
+                headers={"stripe-signature": hdr},
+            )
+            assert res.status_code == 400

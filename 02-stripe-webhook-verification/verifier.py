@@ -22,14 +22,22 @@ class InvalidSignatureError(WebhookVerificationError):
     """Raised when none of the v1 signatures match the raw payload."""
 
 
-def parse_signature_header(header: str) -> tuple[int, list[str]]:
+def parse_signature_header(
+    header: str,
+    *,
+    max_header_bytes: int = 8192,
+    max_signatures: int = 10,
+) -> tuple[int, list[str]]:
     """
     Parse Stripe-Signature header format: 't=<unix_ts>,v1=<hex>,v1=<hex2>'.
 
-    Rejects duplicate 't' keys to prevent header ambiguity/smuggling.
+    Enforces header size and signature count caps, rejects duplicate 't' keys,
+    and requires strictly ASCII unsigned digits for timestamps.
     """
     if not header or not header.strip():
         raise MalformedSignatureHeaderError("Missing Stripe-Signature header.")
+    if len(header.encode("utf-8")) > max_header_bytes:
+        raise MalformedSignatureHeaderError("Stripe-Signature header exceeds maximum size.")
 
     timestamp: int | None = None
     v1_signatures: list[str] = []
@@ -48,13 +56,14 @@ def parse_signature_header(header: str) -> tuple[int, list[str]]:
         if key == "t":
             if timestamp is not None:
                 raise MalformedSignatureHeaderError("Duplicate timestamp ('t') in Stripe-Signature header.")
-            try:
-                timestamp = int(value)
-            except ValueError as exc:
-                raise MalformedSignatureHeaderError("Invalid timestamp in Stripe-Signature header.") from exc
+            if not value.isascii() or not value.isdigit():
+                raise MalformedSignatureHeaderError("Invalid timestamp in Stripe-Signature header.")
+            timestamp = int(value)
         elif key == "v1":
             if value:
                 v1_signatures.append(value)
+                if len(v1_signatures) > max_signatures:
+                    raise MalformedSignatureHeaderError("Too many v1 signatures in Stripe-Signature header.")
 
     if timestamp is None:
         raise MalformedSignatureHeaderError("Missing timestamp ('t') in Stripe-Signature header.")
@@ -71,6 +80,8 @@ def verify_stripe_signature(
     *,
     tolerance_seconds: int = 300,
     now: int | None = None,
+    max_header_bytes: int = 8192,
+    max_signatures: int = 10,
 ) -> int:
     """
     Verify a Stripe webhook signature against the exact raw request bytes.
@@ -88,7 +99,11 @@ def verify_stripe_signature(
     if not secret_list:
         raise ValueError("At least one non-empty webhook signing secret is required.")
 
-    timestamp, v1_signatures = parse_signature_header(sig_header)
+    timestamp, v1_signatures = parse_signature_header(
+        sig_header,
+        max_header_bytes=max_header_bytes,
+        max_signatures=max_signatures,
+    )
 
     current_time = int(time.time()) if now is None else now
     if abs(current_time - timestamp) > tolerance_seconds:

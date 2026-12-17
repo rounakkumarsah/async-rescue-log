@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 from store import IdempotencyStore
 from verifier import WebhookVerificationError, verify_stripe_signature
@@ -15,10 +16,13 @@ async def _read_raw_body_limited(request: Request, max_bytes: int) -> bytes:
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
-            if int(content_length) > max_bytes:
-                raise HTTPException(status_code=413, detail="Payload too large.")
+            parsed_length = int(content_length)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+        if parsed_length < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+        if parsed_length > max_bytes:
+            raise HTTPException(status_code=413, detail="Payload too large.")
 
     buf = bytearray()
     async for chunk in request.stream():
@@ -90,21 +94,48 @@ def create_app(
         if not isinstance(event_type, str) or not event_type.strip():
             raise HTTPException(status_code=400, detail="Missing valid event 'type'.")
 
-        claimed = event_store.claim_event(event_id, event_type, now=current_now)
-        if not claimed:
+        outcome, claim_token = await run_in_threadpool(
+            event_store.claim_event,
+            event_id,
+            event_type,
+            now=current_now,
+        )
+        if outcome == "completed":
             return {"status": "duplicate_ignored", "event_id": event_id}
-
-        try:
-            if event_handler is not None:
-                event_handler(payload)
-        except Exception as exc:
-            event_store.mark_failed(event_id, str(exc), now=current_now)
+        if outcome == "in_progress":
             raise HTTPException(
-                status_code=500,
-                detail="Downstream event processing failed; safe to retry.",
-            ) from exc
+                status_code=409,
+                detail="Event is currently being processed; retry later.",
+            )
+        assert claim_token is not None
 
-        event_store.mark_completed(event_id, now=current_now)
+        if event_handler is not None:
+            try:
+                await run_in_threadpool(event_handler, payload)
+            except Exception as exc:
+                await run_in_threadpool(
+                    event_store.mark_failed,
+                    event_id,
+                    claim_token,
+                    str(exc),
+                    now=current_now,
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail="Downstream event processing failed; safe to retry.",
+                ) from exc
+
+        committed = await run_in_threadpool(
+            event_store.mark_completed,
+            event_id,
+            claim_token,
+            now=current_now,
+        )
+        if not committed:
+            raise HTTPException(
+                status_code=409,
+                detail="Processing lease was lost before completion.",
+            )
         return {"status": "processed", "event_id": event_id}
 
     return app
